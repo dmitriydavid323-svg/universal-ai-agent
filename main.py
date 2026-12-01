@@ -4,7 +4,6 @@ import os
 from fastapi import FastAPI
 from fastapi.responses import HTMLResponse
 from openai import OpenAI
-from workers import asgi
 
 app = FastAPI(title="Universal AI Agent")
 
@@ -169,6 +168,3 @@ async def chat(data: dict):
 @app.get("/health")
 async def health():
     return {"status": "ok"}
-
-
-Default = asgi.entrypoint(app)
