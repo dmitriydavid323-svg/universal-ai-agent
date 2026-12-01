@@ -67,6 +67,11 @@ async def home():
             }
             .user { color: #1558a6; }
             .ai { color: #16803c; }
+            .model {
+                color: #777;
+                font-size: 12px;
+                margin-top: 5px;
+            }
         </style>
     </head>
     <body>
@@ -111,6 +116,13 @@ async def home():
 
                 loading.textContent = "Агент: " +
                     (data.reply || data.error || "Нет ответа");
+
+                if (data.model) {
+                    const modelInfo = document.createElement("div");
+                    modelInfo.className = "model";
+                    modelInfo.textContent = "Модель: " + data.model;
+                    loading.appendChild(modelInfo);
+                }
 
             } catch (error) {
                 loading.textContent = "Ошибка соединения с сервером.";
@@ -157,7 +169,10 @@ async def chat(data: dict):
             ]
         )
 
-        return {"reply": response.choices[0].message.content}
+        return {
+            "reply": response.choices[0].message.content,
+            "model": response.model
+        }
 
     except Exception as e:
         print(
