@@ -3,8 +3,10 @@ import os
 import base64
 import uuid
 import re
+import json
+import asyncio
 
-from fastapi import FastAPI
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse
 from openai import OpenAI
 
@@ -14,6 +16,7 @@ app = FastAPI(title="Universal AI Agent")
 AI_API_KEY = os.getenv("AI_API_KEY")
 AI_BASE_URL = os.getenv("AI_BASE_URL")
 MODEL = os.getenv("AI_MODEL", "nvidia/nemotron-3.5-super-vl:free")
+LOCAL_AGENT_TOKEN = os.getenv("LOCAL_AGENT_TOKEN")
 
 client = None
 
@@ -23,25 +26,115 @@ if AI_API_KEY:
         base_url=AI_BASE_URL or None
     )
 
-
-# Временная память сессий в оперативной памяти сервера.
-# Каждая сессия имеет собственную историю и последнее изображение.
 sessions = {}
 
+# Подключённый локальный помощник
+local_agent = None
+local_agent_lock = asyncio.Lock()
+pending_requests = {}
+
+
 SYSTEM_PROMPT = """
-Ты — универсальный ИИ-агент.
+Ты — Universal AI Agent, универсальный ИИ-агент.
+
 Отвечай на русском языке, если пользователь не попросил другой язык.
 Будь точным, объективным и полезным.
-Не выдумывай факты. Если чего-то не знаешь — прямо скажи.
-Учитывай предыдущие сообщения диалога.
-Если пользователь задаёт вопрос о ранее загруженном изображении,
-анализируй именно это изображение, которое передано в текущем запросе.
+Не выдумывай факты.
+
+У тебя есть возможность управлять локальным помощником Windows.
+Если пользователь просит изучить компьютер, искать файлы или анализировать
+диски, используй доступные инструменты.
+
+Не утверждай, что выполнил действие, если инструмент не вернул результат.
+
+На первом этапе разрешены только чтение, поиск и анализ.
+Не пытайся перемещать, переименовывать или удалять файлы.
+Не проси пользователя выполнять команды вручную, если можешь
+воспользоваться локальным помощником.
+
+Если компьютер не подключён, прямо сообщи об этом.
 """
+
+
+# Инструменты, которые ИИ может вызывать самостоятельно.
+TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "list_drives",
+            "description": "Получить список дисков компьютера Windows.",
+            "parameters": {
+                "type": "object",
+                "properties": {},
+                "required": []
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_scan_overview",
+            "description": (
+                "Получить общую информацию о ранее созданном отчёте "
+                "сканирования компьютера: количество файлов, папок, "
+                "общий размер и другие показатели."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {},
+                "required": []
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "search_files",
+            "description": (
+                "Найти файлы на компьютере по имени или части имени. "
+                "Поиск выполняется локальным помощником."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "Имя файла или часть имени."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "Максимальное число результатов."
+                    }
+                },
+                "required": ["query"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_file_info",
+            "description": (
+                "Получить подробную информацию о конкретном файле "
+                "по его полному пути."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Полный путь к файлу Windows."
+                    }
+                },
+                "required": ["path"]
+            }
+        }
+    }
+]
 
 
 def get_session(session_id):
     try:
-        # Проверяем, что идентификатор является корректным UUID.
         session_id = str(uuid.UUID(session_id))
     except (ValueError, TypeError, AttributeError):
         return None
@@ -78,6 +171,161 @@ def validate_image(image_data):
         return False
 
 
+async def call_local_agent(tool_name, arguments):
+    global local_agent
+
+    if local_agent is None:
+        return {
+            "error": "Компьютер не подключён к локальному помощнику."
+        }
+
+    request_id = str(uuid.uuid4())
+    future = asyncio.get_running_loop().create_future()
+
+    pending_requests[request_id] = future
+
+    try:
+        async with local_agent_lock:
+            if local_agent is None:
+                return {"error": "Локальный помощник отключён."}
+
+            await local_agent.send_json({
+                "type": "tool_call",
+                "request_id": request_id,
+                "tool": tool_name,
+                "arguments": arguments
+            })
+
+        result = await asyncio.wait_for(future, timeout=120)
+
+        return result
+
+    except asyncio.TimeoutError:
+        return {"error": "Локальный помощник не ответил за 120 секунд."}
+
+    except Exception as e:
+        print("LOCAL AGENT ERROR:", repr(e))
+        return {"error": "Ошибка связи с локальным помощником."}
+
+    finally:
+        pending_requests.pop(request_id, None)
+
+
+@app.websocket("/agent/connect")
+async def agent_connect(websocket: WebSocket):
+    global local_agent
+
+    token = websocket.query_params.get("token")
+
+    if (
+        not LOCAL_AGENT_TOKEN
+        or not token
+        or token != LOCAL_AGENT_TOKEN
+    ):
+        await websocket.close(code=1008)
+        return
+
+    await websocket.accept()
+
+    async with local_agent_lock:
+        if local_agent is not None:
+            try:
+                await local_agent.close()
+            except Exception:
+                pass
+
+        local_agent = websocket
+
+    print("LOCAL AGENT CONNECTED")
+
+    try:
+        await websocket.send_json({
+            "type": "connected",
+            "message": "Локальный помощник подключён."
+        })
+
+        while True:
+            data = await websocket.receive_json()
+
+            if data.get("type") == "tool_result":
+                request_id = data.get("request_id")
+                future = pending_requests.get(request_id)
+
+                if future and not future.done():
+                    future.set_result(data.get("result", {}))
+
+    except WebSocketDisconnect:
+        print("LOCAL AGENT DISCONNECTED")
+
+    except Exception as e:
+        print("WEBSOCKET ERROR:", repr(e))
+
+    finally:
+        async with local_agent_lock:
+            if local_agent is websocket:
+                local_agent = None
+
+        for future in list(pending_requests.values()):
+            if not future.done():
+                future.set_result({
+                    "error": "Локальный помощник отключился."
+                })
+
+
+async def run_agent(api_messages):
+    for _ in range(8):
+        response = client.chat.completions.create(
+            model=MODEL,
+            messages=api_messages,
+            tools=TOOLS,
+            tool_choice="auto"
+        )
+
+        assistant_message = response.choices[0].message
+
+        if not assistant_message.tool_calls:
+            return assistant_message.content or "Модель вернула пустой ответ."
+
+        api_messages.append(
+            assistant_message.model_dump(exclude_none=True)
+        )
+
+        for tool_call in assistant_message.tool_calls:
+            tool_name = tool_call.function.name
+
+            try:
+                arguments = json.loads(
+                    tool_call.function.arguments or "{}"
+                )
+            except Exception:
+                arguments = {}
+
+            if tool_name in {
+                "list_drives",
+                "get_scan_overview",
+                "search_files",
+                "get_file_info"
+            }:
+                result = await call_local_agent(
+                    tool_name,
+                    arguments
+                )
+            else:
+                result = {"error": "Неизвестный инструмент."}
+
+            api_messages.append({
+                "role": "tool",
+                "tool_call_id": tool_call.id,
+                "content": json.dumps(
+                    result,
+                    ensure_ascii=False,
+                    default=str
+                )
+            })
+
+    return "Превышено максимальное количество последовательных вызовов инструментов."
+
+
 @app.get("/", response_class=HTMLResponse)
 async def home():
     return """
@@ -87,37 +335,31 @@ async def home():
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Universal AI Agent</title>
-
 <style>
-* {
-    box-sizing: border-box;
-}
-
+* { box-sizing: border-box; }
 body {
     margin: 0;
     background: #101114;
-    color: #eeeeee;
+    color: #eee;
     font-family: Arial, sans-serif;
 }
-
 .container {
     max-width: 900px;
-    margin: 0 auto;
+    margin: auto;
     padding: 20px;
 }
-
-h1 {
-    text-align: center;
-    font-size: 25px;
-    margin-bottom: 5px;
-}
-
+h1 { text-align: center; font-size: 25px; }
 .subtitle {
     text-align: center;
     color: #999;
-    margin-bottom: 20px;
+    margin-bottom: 12px;
 }
-
+#connection {
+    text-align: center;
+    color: #aaa;
+    font-size: 13px;
+    margin-bottom: 15px;
+}
 #chat {
     height: 65vh;
     min-height: 350px;
@@ -127,7 +369,6 @@ h1 {
     border-radius: 12px;
     padding: 15px;
 }
-
 .message {
     margin: 12px 0;
     padding: 13px;
@@ -136,17 +377,8 @@ h1 {
     overflow-wrap: anywhere;
     white-space: pre-wrap;
 }
-
-.user {
-    background: #263b55;
-    margin-left: 10%;
-}
-
-.assistant {
-    background: #292a32;
-    margin-right: 5%;
-}
-
+.user { background: #263b55; margin-left: 10%; }
+.assistant { background: #292a32; margin-right: 5%; }
 .message img {
     display: block;
     max-width: 100%;
@@ -154,19 +386,8 @@ h1 {
     margin-top: 10px;
     border-radius: 8px;
 }
-
-.model {
-    color: #999;
-    font-size: 12px;
-    margin-top: 8px;
-}
-
-.controls {
-    display: flex;
-    gap: 8px;
-    margin-top: 12px;
-}
-
+.model { color: #999; font-size: 12px; margin-top: 8px; }
+.controls { display: flex; gap: 8px; margin-top: 12px; }
 textarea {
     flex: 1;
     min-width: 0;
@@ -180,7 +401,6 @@ textarea {
     padding: 12px;
     font-size: 15px;
 }
-
 button {
     border: none;
     border-radius: 8px;
@@ -188,28 +408,14 @@ button {
     cursor: pointer;
     font-size: 14px;
 }
-
-#send {
-    background: #3478d4;
-    color: white;
-}
-
-#send:disabled {
-    opacity: 0.5;
-    cursor: wait;
-}
-
-#attach {
-    background: #343640;
-    color: white;
-}
-
+#send { background: #3478d4; color: white; }
+#send:disabled { opacity: .5; cursor: wait; }
+#attach { background: #343640; color: white; }
 #remove {
     background: #713838;
     color: white;
     margin-top: 8px;
 }
-
 #imagePreview {
     display: none;
     margin-top: 12px;
@@ -217,116 +423,85 @@ button {
     background: #202127;
     border-radius: 8px;
 }
-
 #imagePreview img {
     max-width: 180px;
     max-height: 140px;
     display: block;
-    border-radius: 6px;
     margin-bottom: 8px;
 }
-
-#status {
-    color: #aaa;
+#status, #imageStatus {
     font-size: 13px;
     margin-top: 10px;
     min-height: 18px;
-}
-
-#imageStatus {
-    color: #8fc5a0;
-    font-size: 13px;
-    margin-top: 8px;
-}
-
-.welcome {
     color: #aaa;
-    text-align: center;
-    padding: 35px 10px;
 }
+.welcome { color: #aaa; text-align: center; padding: 35px 10px; }
 </style>
 </head>
-
 <body>
 <div class="container">
-
 <h1>Universal AI Agent</h1>
 <div class="subtitle">Твой универсальный ИИ-помощник</div>
+<div id="connection">Проверка подключения компьютера...</div>
 
 <div id="chat">
-    <div class="welcome">
-        Привет! Чем могу помочь?
-        <br><br>
-        Можно отправлять текст и изображения.
-    </div>
+<div class="welcome">Привет! Чем могу помочь?</div>
 </div>
 
 <div id="imagePreview">
-    <img id="preview" alt="Предпросмотр изображения">
-    <div>Изображение выбрано</div>
-    <button id="remove" onclick="removeImage()">Удалить изображение</button>
+<img id="preview" alt="Предпросмотр изображения">
+<div>Изображение выбрано</div>
+<button id="remove" onclick="removeImage()">Удалить изображение</button>
 </div>
 
 <div id="imageStatus"></div>
 
 <div class="controls">
-    <textarea id="message" placeholder="Напиши сообщение..."></textarea>
-    <button id="send" onclick="sendMessage()">Отправить</button>
+<textarea id="message" placeholder="Напиши сообщение..."></textarea>
+<button id="send" onclick="sendMessage()">Отправить</button>
 </div>
 
 <div class="controls">
-    <button id="attach" onclick="document.getElementById('file').click()">
-        Прикрепить изображение
-    </button>
-    <input
-        id="file"
-        type="file"
-        accept="image/jpeg,image/png,image/webp,image/gif"
-        style="display:none"
-        onchange="selectImage(event)"
-    >
+<button id="attach" onclick="document.getElementById('file').click()">
+Прикрепить изображение
+</button>
+<input id="file" type="file"
+accept="image/jpeg,image/png,image/webp,image/gif"
+style="display:none" onchange="selectImage(event)">
 </div>
 
 <div id="status"></div>
-
 </div>
 
 <script>
-let sessionId = null;
+let sessionId;
 let selectedImage = null;
 let busy = false;
 
 function getSessionId() {
     try {
         let id = localStorage.getItem("universal_agent_session");
-
         if (!id || !/^[0-9a-f-]{36}$/i.test(id)) {
             id = crypto.randomUUID();
             localStorage.setItem("universal_agent_session", id);
         }
-
         return id;
-    } catch (error) {
+    } catch (e) {
         return crypto.randomUUID();
     }
 }
 
 sessionId = getSessionId();
 
-
 function scrollChat() {
     const chat = document.getElementById("chat");
     chat.scrollTop = chat.scrollHeight;
 }
 
-
 function addMessage(role, text, model = null, image = null, hasImage = false) {
     const chat = document.getElementById("chat");
-
     const welcome = chat.querySelector(".welcome");
-    if (welcome) {
-        welcome.remove();
-    }
+    if (welcome) welcome.remove();
 
     const message = document.createElement("div");
     message.className = "message " + role;
@@ -343,42 +518,48 @@ function addMessage(role, text, model = null, image = null, hasImage = false) {
     } else if (hasImage && role === "user") {
         const label = document.createElement("div");
         label.textContent = "📷 Изображение было прикреплено";
-        label.style.color = "#a9c8ee";
         message.appendChild(label);
     }
 
     if (model) {
-        const modelInfo = document.createElement("div");
-        modelInfo.className = "model";
-        modelInfo.textContent = "Модель: " + model;
-        message.appendChild(modelInfo);
+        const info = document.createElement("div");
+        info.className = "model";
+        info.textContent = "Модель: " + model;
+        message.appendChild(info);
     }
 
     chat.appendChild(message);
     scrollChat();
 }
 
+async function checkConnection() {
+    try {
+        const response = await fetch("/agent/status");
+        const data = await response.json();
+        document.getElementById("connection").textContent =
+            data.connected
+            ? "🟢 Компьютер подключён"
+            : "⚪ Компьютер пока не подключён";
+    } catch (e) {
+        document.getElementById("connection").textContent =
+            "Не удалось проверить подключение компьютера";
+    }
+}
 
 async function loadHistory() {
     try {
         const response = await fetch(
             "/history?session_id=" + encodeURIComponent(sessionId)
         );
-
         const data = await response.json();
 
-        if (!response.ok || data.error) {
-            document.getElementById("status").textContent =
-                data.error || "Не удалось загрузить историю";
-            return;
-        }
+        if (!response.ok || data.error) return;
 
         const chat = document.getElementById("chat");
         chat.innerHTML = "";
 
         if (!data.history || data.history.length === 0) {
-            chat.innerHTML =
-                '<div class="welcome">Привет! Чем могу помочь?</div>';
+            chat.innerHTML = '<div class="welcome">Привет! Чем могу помочь?</div>';
         } else {
             for (const item of data.history) {
                 addMessage(
@@ -393,26 +574,20 @@ async function loadHistory() {
 
         if (data.image_attached) {
             document.getElementById("imageStatus").textContent =
-                "📷 Последнее изображение сохранено для следующих вопросов";
+                "📷 Последнее изображение сохранено";
         }
-
-    } catch (error) {
+    } catch (e) {
         document.getElementById("status").textContent =
             "Не удалось восстановить историю диалога";
     }
 }
 
-
 function selectImage(event) {
     const file = event.target.files[0];
-
     if (!file) return;
 
     const allowed = [
-        "image/jpeg",
-        "image/png",
-        "image/webp",
-        "image/gif"
+        "image/jpeg", "image/png", "image/webp", "image/gif"
     ];
 
     if (!allowed.includes(file.type)) {
@@ -428,27 +603,20 @@ function selectImage(event) {
     }
 
     const reader = new FileReader();
-
     reader.onload = function(e) {
         selectedImage = e.target.result;
-
         document.getElementById("preview").src = selectedImage;
         document.getElementById("imagePreview").style.display = "block";
         document.getElementById("imageStatus").textContent =
-            "📷 Изображение готово. Оно останется доступным для следующих вопросов.";
+            "📷 Изображение готово";
     };
-
     reader.readAsDataURL(file);
 }
 
-
 async function removeImage() {
     selectedImage = null;
-
     document.getElementById("file").value = "";
     document.getElementById("imagePreview").style.display = "none";
-    document.getElementById("imageStatus").textContent =
-        "Изображение удаляется из текущей сессии...";
 
     try {
         const response = await fetch("/clear-image", {
@@ -456,23 +624,15 @@ async function removeImage() {
             headers: {"Content-Type": "application/json"},
             body: JSON.stringify({session_id: sessionId})
         });
-
         const data = await response.json();
 
-        if (data.success) {
-            document.getElementById("imageStatus").textContent =
-                "Изображение удалено. Можно прикрепить другое.";
-        } else {
-            document.getElementById("imageStatus").textContent =
-                data.error || "Не удалось удалить изображение";
-        }
-
-    } catch (error) {
+        document.getElementById("imageStatus").textContent =
+            data.success ? "Изображение удалено" : "Не удалось удалить изображение";
+    } catch (e) {
         document.getElementById("imageStatus").textContent =
             "Ошибка удаления изображения";
     }
 }
-
 
 async function sendMessage() {
     if (busy) return;
@@ -483,17 +643,12 @@ async function sendMessage() {
     if (!text && !selectedImage) return;
 
     busy = true;
-
-    const sendButton = document.getElementById("send");
-    const status = document.getElementById("status");
-
-    sendButton.disabled = true;
-    status.textContent = "Агент думает...";
+    const button = document.getElementById("send");
+    button.disabled = true;
+    document.getElementById("status").textContent = "Агент думает...";
 
     const imageToSend = selectedImage;
-
     addMessage("user", text || "Проанализируй изображение.", null, imageToSend);
-
     input.value = "";
 
     try {
@@ -513,23 +668,18 @@ async function sendMessage() {
             addMessage("assistant", data.error || "Ошибка сервера");
         } else {
             addMessage("assistant", data.reply, data.model || null);
-
             document.getElementById("imageStatus").textContent =
-                data.image_attached
-                ? "📷 Изображение сохранено. Можешь задавать вопросы о нём."
-                : "";
+                data.image_attached ? "📷 Изображение сохранено" : "";
         }
-
-    } catch (error) {
-        addMessage("assistant", "Не удалось связаться с сервером: " + error.message);
+    } catch (e) {
+        addMessage("assistant", "Не удалось связаться с сервером: " + e.message);
     }
 
-    status.textContent = "";
-    sendButton.disabled = false;
+    document.getElementById("status").textContent = "";
+    button.disabled = false;
     busy = false;
     input.focus();
 }
-
 
 document.getElementById("message").addEventListener("keydown", function(event) {
     if (event.key === "Enter" && !event.shiftKey) {
@@ -538,10 +688,10 @@ document.getElementById("message").addEventListener("keydown", function(event) {
     }
 });
 
-
 loadHistory();
+checkConnection();
+setInterval(checkConnection, 10000);
 </script>
-
 </body>
 </html>
 """
@@ -568,36 +718,35 @@ async def clear_image(data: dict):
         return {"error": "Некорректная сессия"}
 
     session["last_image"] = None
-
     return {"success": True}
+
+
+@app.get("/agent/status")
+async def agent_status():
+    return {"connected": local_agent is not None}
 
 
 @app.post("/chat")
 async def chat(data: dict):
     if client is None:
-        return {
-            "error": "Не настроен API-ключ. Проверь переменные окружения Render."
-        }
+        return {"error": "Не настроен API-ключ."}
 
     session = get_session(data.get("session_id"))
 
     if session is None:
-        return {"error": "Некорректная сессия. Обнови страницу приложения."}
+        return {"error": "Некорректная сессия."}
 
     message = data.get("message", "")
+
     if not isinstance(message, str):
         message = ""
 
     message = message.strip()
-
     image_data = data.get("image")
 
     if image_data:
         if not validate_image(image_data):
-            return {
-                "error": "Изображение некорректно или превышает допустимый размер 5 МБ."
-            }
-
+            return {"error": "Некорректное изображение или превышен лимит 5 МБ."}
         session["last_image"] = image_data
 
     if not message and not session["last_image"]:
@@ -607,7 +756,6 @@ async def chat(data: dict):
         message = "Подробно проанализируй прикреплённое изображение."
 
     try:
-        # Берём предыдущие сообщения текущей сессии.
         api_messages = [
             {"role": "system", "content": SYSTEM_PROMPT}
         ]
@@ -618,8 +766,6 @@ async def chat(data: dict):
                 "content": item["content"]
             })
 
-        # При каждом вопросе снова передаём последнее изображение,
-        # если пользователь его ещё не удалил или не заменил.
         if session["last_image"]:
             user_content = [
                 {"type": "text", "text": message},
@@ -636,19 +782,10 @@ async def chat(data: dict):
             "content": user_content
         })
 
-        response = client.chat.completions.create(
-            model=MODEL,
-            messages=api_messages
-        )
+        reply = await run_agent(api_messages)
 
-        reply = response.choices[0].message.content
+        actual_model = MODEL
 
-        if not reply:
-            reply = "Модель вернула пустой ответ."
-
-        actual_model = response.model
-
-        # Сохраняем историю только после успешного ответа.
         session["history"].append({
             "role": "user",
             "content": message,
@@ -661,7 +798,6 @@ async def chat(data: dict):
             "model": actual_model
         })
 
-        # Оставляем последние 20 сообщений — примерно 10 обменов.
         session["history"] = session["history"][-20:]
 
         return {
@@ -674,7 +810,10 @@ async def chat(data: dict):
         print("MODEL API ERROR:", repr(e))
 
         return {
-            "error": "Ошибка обращения к модели. Подробности смотри в Render → Logs."
+            "error": (
+                "Ошибка обращения к модели или инструментам. "
+                "Подробности смотри в Render → Logs."
+            )
         }
 
 
@@ -683,5 +822,6 @@ async def health():
     return {
         "status": "ok",
         "model": MODEL,
-        "api_configured": client is not None
+        "api_configured": client is not None,
+        "local_agent_connected": local_agent is not None
     }
