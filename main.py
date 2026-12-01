@@ -159,9 +159,13 @@ async def chat(data: dict):
 
         return {"reply": response.choices[0].message.content}
 
-    except Exception:
+    except Exception as e:
+        print(
+            f"MODEL API ERROR: {type(e).__name__}: {e}",
+            flush=True
+        )
         return {
-            "error": "Не удалось получить ответ от модели. Проверь настройки API."
+            "error": "Ошибка API. Подробности смотри в Render → Logs."
         }
 
 
