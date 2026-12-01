@@ -20,6 +20,11 @@ if AI_API_KEY:
         base_url=AI_BASE_URL or None
     )
 
+# Временная память сессий
+sessions = {}
+
+MAX_HISTORY = 12
+
 
 @app.get("/", response_class=HTMLResponse)
 async def home():
@@ -34,8 +39,8 @@ async def home():
         <style>
             body {
                 font-family: Arial, sans-serif;
-                max-width: 700px;
-                margin: 40px auto;
+                max-width: 750px;
+                margin: 30px auto;
                 padding: 15px;
                 background: #f4f4f4;
             }
@@ -68,8 +73,13 @@ async def home():
                 cursor: pointer;
             }
 
+            button:disabled {
+                opacity: 0.5;
+                cursor: not-allowed;
+            }
+
             .message {
-                margin: 12px 0;
+                margin: 14px 0;
                 white-space: pre-wrap;
                 overflow-wrap: anywhere;
             }
@@ -80,7 +90,7 @@ async def home():
             .model {
                 color: #777;
                 font-size: 12px;
-                margin-top: 5px;
+                margin-top: 6px;
             }
 
             #preview {
@@ -92,23 +102,55 @@ async def home():
             }
 
             .attachment {
-                margin-top: 12px;
+                margin-top: 15px;
+                padding: 12px;
+                background: white;
+                border-radius: 10px;
             }
 
-            #file {
-                margin-top: 10px;
+            #remove {
+                display: none;
+                margin-top: 8px;
+            }
+
+            .toolbar {
+                display: flex;
+                justify-content: space-between;
+                align-items: center;
+                margin-top: 12px;
+                gap: 10px;
+            }
+
+            .hint {
+                color: #777;
+                font-size: 12px;
+                margin-top: 8px;
+            }
+
+            .chat-image {
+                display: block;
+                max-width: 220px;
+                max-height: 220px;
+                border-radius: 8px;
+                margin-top: 8px;
             }
         </style>
     </head>
 
     <body>
+
         <h2>Universal AI Agent</h2>
 
         <div id="chat"></div>
 
         <div class="attachment">
-            <label for="file">Прикрепить изображение:</label>
+
+            <label for="file">
+                <b>Прикрепить изображение</b>
+            </label>
+
             <br>
+
             <input
                 type="file"
                 id="file"
@@ -116,14 +158,23 @@ async def home():
             >
 
             <br>
-            <img id="preview" alt="Предпросмотр изображения">
 
-            <button id="remove" onclick="removeImage()" hidden>
+            <img id="preview" alt="Предпросмотр">
+
+            <br>
+
+            <button id="remove" onclick="removeImage()">
                 Удалить изображение
             </button>
+
+            <div class="hint">
+                JPG, PNG, WEBP или GIF. Максимум 5 МБ.
+            </div>
+
         </div>
 
         <div class="controls">
+
             <input
                 type="text"
                 id="message"
@@ -133,16 +184,39 @@ async def home():
             <button id="send" onclick="sendMessage()">
                 Отправить
             </button>
+
+        </div>
+
+        <div class="toolbar">
+            <span class="hint">История текущей сессии</span>
+
+            <button onclick="clearChat()">
+                Очистить чат
+            </button>
         </div>
 
         <script>
+
         let selectedImage = null;
 
+        const input = document.getElementById("message");
+        const button = document.getElementById("send");
+        const chat = document.getElementById("chat");
         const fileInput = document.getElementById("file");
         const preview = document.getElementById("preview");
         const removeButton = document.getElementById("remove");
 
+        // Отдельная сессия для этого браузера
+        let sessionId = localStorage.getItem("agent_session_id");
+
+        if (!sessionId) {
+            sessionId = crypto.randomUUID();
+            localStorage.setItem("agent_session_id", sessionId);
+        }
+
+
         fileInput.addEventListener("change", function() {
+
             const file = fileInput.files[0];
 
             if (!file) return;
@@ -169,29 +243,74 @@ async def home():
             const reader = new FileReader();
 
             reader.onload = function(event) {
+
                 selectedImage = event.target.result;
+
                 preview.src = selectedImage;
                 preview.style.display = "block";
-                removeButton.hidden = false;
+
+                removeButton.style.display = "inline-block";
             };
 
             reader.readAsDataURL(file);
+
         });
 
 
         function removeImage() {
+
             selectedImage = null;
+
             fileInput.value = "";
             preview.src = "";
+
             preview.style.display = "none";
-            removeButton.hidden = true;
+            removeButton.style.display = "none";
+
+        }
+
+
+        function addMessage(role, text, imageData = null, model = null) {
+
+            const element = document.createElement("div");
+
+            element.className = "message " + role;
+
+            element.textContent =
+                (role === "user" ? "Ты: " : "Агент: ") + text;
+
+            chat.appendChild(element);
+
+            if (imageData) {
+
+                const image = document.createElement("img");
+
+                image.src = imageData;
+                image.className = "chat-image";
+
+                chat.appendChild(image);
+
+            }
+
+            if (model) {
+
+                const modelInfo = document.createElement("div");
+
+                modelInfo.className = "model";
+                modelInfo.textContent = "Модель: " + model;
+
+                element.appendChild(modelInfo);
+
+            }
+
+            chat.scrollTop = chat.scrollHeight;
+
+            return element;
+
         }
 
 
         async function sendMessage() {
-            const input = document.getElementById("message");
-            const button = document.getElementById("send");
-            const chat = document.getElementById("chat");
 
             const text = input.value.trim();
 
@@ -199,74 +318,135 @@ async def home():
                 return;
             }
 
-            const userMessage = document.createElement("div");
-            userMessage.className = "message user";
-            userMessage.textContent = "Ты: " +
-                (text || "Проанализируй изображение");
+            const imageToSend = selectedImage;
 
-            chat.appendChild(userMessage);
-
-            if (selectedImage) {
-                const image = document.createElement("img");
-                image.src = selectedImage;
-                image.style.maxWidth = "200px";
-                image.style.display = "block";
-                image.style.borderRadius = "8px";
-                chat.appendChild(image);
-            }
+            addMessage(
+                "user",
+                text || "Проанализируй изображение",
+                imageToSend
+            );
 
             input.value = "";
-            button.disabled = true;
 
-            const imageToSend = selectedImage;
             removeImage();
 
+            button.disabled = true;
+
             const loading = document.createElement("div");
+
             loading.className = "message ai";
-            loading.textContent = "Агент анализирует...";
+            loading.textContent = "Агент думает...";
+
             chat.appendChild(loading);
 
             try {
+
                 const response = await fetch("/chat", {
+
                     method: "POST",
+
                     headers: {
                         "Content-Type": "application/json"
                     },
+
                     body: JSON.stringify({
+
                         message: text,
-                        image: imageToSend
+                        image: imageToSend,
+                        session_id: sessionId
+
                     })
+
                 });
 
                 const data = await response.json();
 
-                loading.textContent = "Агент: " +
-                    (data.reply || data.error || "Нет ответа");
+                if (!response.ok) {
+                    throw new Error(data.detail || "Ошибка сервера");
+                }
+
+                loading.textContent =
+                    "Агент: " + (data.reply || data.error || "Нет ответа");
 
                 if (data.model) {
+
                     const modelInfo = document.createElement("div");
+
                     modelInfo.className = "model";
                     modelInfo.textContent = "Модель: " + data.model;
+
                     loading.appendChild(modelInfo);
+
                 }
 
             } catch (error) {
+
                 loading.textContent =
-                    "Ошибка соединения с сервером.";
+                    "Ошибка: " + error.message;
+
             }
 
             button.disabled = false;
+
             chat.scrollTop = chat.scrollHeight;
+
         }
 
 
-        document.getElementById("message").addEventListener(
-            "keydown",
-            function(event) {
-                if (event.key === "Enter") sendMessage();
+        async function clearChat() {
+
+            if (!confirm("Очистить историю этого чата и забыть изображение?")) {
+                return;
             }
-        );
+
+            try {
+
+                const response = await fetch("/clear", {
+
+                    method: "POST",
+
+                    headers: {
+                        "Content-Type": "application/json"
+                    },
+
+                    body: JSON.stringify({
+                        session_id: sessionId
+                    })
+
+                });
+
+                if (!response.ok) {
+                    throw new Error("Не удалось очистить историю");
+                }
+
+                chat.innerHTML = "";
+
+                removeImage();
+
+                addMessage(
+                    "ai",
+                    "История очищена. Начнём новый разговор."
+                );
+
+            } catch (error) {
+
+                alert(error.message);
+
+            }
+
+        }
+
+
+        input.addEventListener("keydown", function(event) {
+
+            if (event.key === "Enter") {
+                sendMessage();
+            }
+
+        });
+
         </script>
+
     </body>
     </html>
     """
@@ -274,8 +454,13 @@ async def home():
 
 @app.post("/chat")
 async def chat(data: dict):
+
     message = data.get("message", "").strip()
     image_data = data.get("image")
+    session_id = data.get("session_id", "")
+
+    if not isinstance(session_id, str) or not session_id or len(session_id) > 100:
+        return {"error": "Некорректная сессия"}
 
     if not message and not image_data:
         return {"error": "Напиши сообщение или прикрепи изображение"}
@@ -283,80 +468,172 @@ async def chat(data: dict):
     if client is None:
         return {"error": "API-ключ модели ещё не настроен"}
 
+    session = sessions.setdefault(
+        session_id,
+        {
+            "history": [],
+            "last_image": None
+        }
+    )
+
     try:
+
+        # Проверяем новое изображение
         if image_data:
+
             if not isinstance(image_data, str):
                 return {"error": "Некорректное изображение"}
 
-            if len(image_data) > 7_000_000:
+            if len(image_data) > 8_000_000:
                 return {"error": "Изображение слишком большое"}
 
-            if not image_data.startswith(
-                ("data:image/jpeg;base64,",
-                 "data:image/png;base64,",
-                 "data:image/webp;base64,",
-                 "data:image/gif;base64,")
-            ):
+            allowed_prefixes = (
+                "data:image/jpeg;base64,",
+                "data:image/png;base64,",
+                "data:image/webp;base64,",
+                "data:image/gif;base64,"
+            )
+
+            if not image_data.startswith(allowed_prefixes):
                 return {"error": "Неподдерживаемый формат изображения"}
 
-            header, encoded = image_data.split(",", 1)
-
             try:
+
+                header, encoded = image_data.split(",", 1)
+
                 base64.b64decode(encoded, validate=True)
+
             except Exception:
                 return {"error": "Не удалось прочитать изображение"}
 
-            user_content = [
+            # Запоминаем последнее изображение
+            session["last_image"] = image_data
+
+
+        # Формируем текущий запрос
+        user_text = message or "Подробно проанализируй изображение."
+
+        if session["last_image"]:
+
+            current_content = [
                 {
                     "type": "text",
-                    "text": message or "Подробно проанализируй это изображение."
+                    "text": user_text
                 },
                 {
                     "type": "image_url",
                     "image_url": {
-                        "url": image_data
+                        "url": session["last_image"]
                     }
                 }
             ]
 
         else:
-            user_content = message
 
+            current_content = user_text
+
+
+        # Собираем историю разговора
+        messages = [
+
+            {
+                "role": "system",
+                "content": (
+                    "Ты универсальный ИИ-агент. "
+                    "Отвечай полезно, точно и подробно на русском языке. "
+                    "Учитывай историю разговора. "
+                    "Если пользователь задаёт последующие вопросы "
+                    "по ранее загруженному изображению, используй "
+                    "изображение, переданное в текущем сообщении. "
+                    "Не утверждай, что не видишь изображение, "
+                    "если оно присутствует в текущем запросе. "
+                    "Не выдумывай факты и отделяй предположения от наблюдений."
+                )
+            }
+
+        ]
+
+        messages.extend(session["history"])
+
+        messages.append({
+            "role": "user",
+            "content": current_content
+        })
+
+
+        # Запрос к модели
         response = client.chat.completions.create(
+
             model=MODEL,
-            messages=[
-                {
-                    "role": "system",
-                    "content": (
-                        "Ты универсальный ИИ-агент. "
-                        "Отвечай полезно, точно и на русском языке. "
-                        "Если получаешь изображение, анализируй "
-                        "его содержимое внимательно и подробно."
-                    )
-                },
-                {
-                    "role": "user",
-                    "content": user_content
-                }
-            ]
+
+            messages=messages
+
         )
 
+        reply = response.choices[0].message.content or ""
+
+        actual_model = response.model
+
+
+        # Сохраняем историю без повторного копирования изображения
+        session["history"].append({
+
+            "role": "user",
+            "content": user_text
+
+        })
+
+        session["history"].append({
+
+            "role": "assistant",
+            "content": reply
+
+        })
+
+        # Оставляем последние 12 сообщений
+        session["history"] = session["history"][-MAX_HISTORY:]
+
+
         return {
-            "reply": response.choices[0].message.content,
-            "model": response.model
+
+            "reply": reply,
+            "model": actual_model
+
         }
 
+
     except Exception as e:
+
         print(
             f"MODEL API ERROR: {type(e).__name__}: {e}",
             flush=True
         )
 
         return {
+
             "error": "Ошибка API. Подробности смотри в Render → Logs."
+
         }
+
+
+@app.post("/clear")
+async def clear_chat(data: dict):
+
+    session_id = data.get("session_id", "")
+
+    if not isinstance(session_id, str) or not session_id or len(session_id) > 100:
+        return {"error": "Некорректная сессия"}
+
+    sessions.pop(session_id, None)
+
+    return {"status": "cleared"}
 
 
 @app.get("/health")
 async def health():
-    return {"status": "ok"}
+
+    return {
+        "status": "ok",
+        "model": MODEL,
+        "active_sessions": len(sessions)
+    }
